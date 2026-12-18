@@ -31,11 +31,18 @@ function toSnapshotRecord(entity, record) {
   for (const name of SNAPSHOT_FIELDS[entity]) {
     const value = record.fields[name];
     if (value === undefined || value === null) continue;
-    if (Array.isArray(value)) fields[name] = value.map(slimLink);
+    // Arrays are either to-many links (objects) or multi-select values (strings, e.g. Category).
+    if (Array.isArray(value)) fields[name] = value.map((v) => (v && typeof v === 'object' ? slimLink(v) : v));
     else fields[name] = typeof value === 'object' ? slimLink(value) : value;
   }
   return { id: record.id, fields };
 }
+
+// Shown to Claude's artifact search; plain text, no data from the snapshot.
+const SEARCH_DESCRIPTION =
+  'Read-only viewer for a small CRM in Ukrainian: orders, leads, products, companies, contacts and activities. ' +
+  'People search, filter and sort tables, open a detail page for each record and see payment status badges. ' +
+  'A sidebar layout with data tables and simple charts on an overview page. Also called an order tracker or CRM dashboard.';
 
 // JSON inside <script type="application/json"> must not be able to close the tag, and the
 // publish step rejects raw U+FFFD, so both are written as escapes.
@@ -58,15 +65,25 @@ async function main() {
   if (!body) throw new Error('Не вдалося знайти розмітку <body> у public/index.html');
 
   const snapshot = { fetchedAt: new Date().toISOString(), tables };
-  const html = `<title>Облік замовлень</title>
+  const html = `<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Облік замовлень</title>
+<meta name="claude:search" content="${SEARCH_DESCRIPTION}">
 <style>
 ${read('styles.css')}
 </style>
+</head>
+<body>
 ${body[1].trim()}
 <script type="application/json" id="snapshot">${safeJson(snapshot)}</script>
 <script>
 ${read('app.js')}
 </script>
+</body>
+</html>
 `;
 
   fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });

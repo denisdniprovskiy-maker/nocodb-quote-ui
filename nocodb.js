@@ -1,7 +1,8 @@
 'use strict';
 
-// Shared read-only NocoDB access for server.js (live proxy) and build-artifact.js (snapshot).
-// Loads .env on require and only ever issues GET requests.
+// Shared NocoDB access for server.js (live proxy) and build-artifact.js (snapshot).
+// Loads .env on require. Reads go through upstreamGet; the only writes are creating and
+// updating Quotes records (createRecord / updateRecord / changeLinks), used by server.js.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,6 +12,8 @@ loadEnv(path.join(__dirname, '.env'));
 const NOCODB_URL = (process.env.NOCODB_URL || 'https://app.nocodb.com').replace(/\/+$/, '');
 const BASE_ID = process.env.NOCODB_BASE_ID || 'pbje4jyruzt4csb';
 const TOKEN = process.env.NOCODB_TOKEN;
+// Optional separate token with write rights (dataInsert, dataUpdate, links); reads keep using NOCODB_TOKEN.
+const WRITE_TOKEN = process.env.NOCODB_WRITE_TOKEN || TOKEN;
 
 const PAGE_SIZE = 100; // NocoDB v3 caps pageSize at 100
 const MAX_PAGES = 500;
@@ -68,16 +71,19 @@ function runQueued(task) {
   return run;
 }
 
-async function upstreamGet(url) {
+async function upstreamRequest(url, { method = 'GET', body } = {}) {
+  const headers = { 'xc-token': method === 'GET' ? TOKEN : WRITE_TOKEN, accept: 'application/json' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
   for (let attempt = 0; ; attempt++) {
     const res = await runQueued(async () => {
-      const r = await fetch(url, { headers: { 'xc-token': TOKEN, accept: 'application/json' } });
+      const r = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
       return { ok: r.ok, status: r.status, headers: r.headers, text: await r.text() };
     });
     const text = res.text;
     if (res.ok) return text ? JSON.parse(text) : null;
 
-    const retryable = res.status === 429 || res.status >= 500;
+    // Writes are retried only after a 429, when NocoDB has rejected the request unprocessed.
+    const retryable = res.status === 429 || (method === 'GET' && res.status >= 500);
     if (!retryable || attempt >= MAX_RETRIES) throw new UpstreamError(res.status, text.slice(0, 300));
 
     const retryAfter = Number(res.headers.get('retry-after'));
@@ -90,6 +96,8 @@ async function upstreamGet(url) {
     }
   }
 }
+
+const upstreamGet = (url) => upstreamRequest(url);
 
 // Junction-table fields NocoDB adds to responses; the UI never needs them.
 function slimRecord(record) {
@@ -125,12 +133,36 @@ async function getRecord(entity, id) {
   return slimRecord(await upstreamGet(`${recordsUrl(entity)}/${encodeURIComponent(id)}`));
 }
 
+// Creates one record and returns its id.
+async function createRecord(entity, fields) {
+  const body = await upstreamRequest(recordsUrl(entity), { method: 'POST', body: { fields } });
+  const created = Array.isArray(body?.records) ? body.records[0] : body;
+  if (created?.id === undefined) throw new UpstreamError(500, 'NocoDB did not return the new record id');
+  return created.id;
+}
+
+// Updates one record. `expected` holds field values the record must still have
+// (NocoDB checks them in the same transaction and answers 409 otherwise).
+async function updateRecord(entity, id, fields, expected) {
+  const payload = { id, fields };
+  if (expected) payload.expected = expected;
+  await upstreamRequest(recordsUrl(entity), { method: 'PATCH', body: payload });
+}
+
+// Links (POST) or unlinks (DELETE) records on a has-many / many-to-many field.
+async function changeLinks(entity, linkFieldId, recordId, ids, method) {
+  for (let i = 0; i < ids.length; i += 100) {
+    const url = `${NOCODB_URL}/api/v3/data/${BASE_ID}/${TABLES[entity]}/links/${linkFieldId}/${encodeURIComponent(recordId)}`;
+    await upstreamRequest(url, { method, body: ids.slice(i, i + 100).map((id) => ({ id })) });
+  }
+}
+
 // Turns a fetch/TLS failure into a message the UI or the console can show.
 function describeNetworkError(err) {
   if (err instanceof UpstreamError) {
-    return err.status === 401 || err.status === 403
-      ? 'NocoDB відхилив токен доступу. Перевірте NOCODB_TOKEN у файлі .env.'
-      : `NocoDB повернув помилку ${err.status}.`;
+    if (err.status === 401) return 'NocoDB відхилив токен доступу. Перевірте NOCODB_TOKEN у файлі .env.';
+    if (err.status === 403) return 'Токен NocoDB не має потрібних прав. Для створення й редагування замовлень потрібен токен із правом запису: додайте NOCODB_WRITE_TOKEN у файл .env і перезапустіть сервер.';
+    return `NocoDB повернув помилку ${err.status}.`;
   }
   const code = String(err?.cause?.code || '');
   return /CERT|SIGNATURE|SELF_SIGNED/.test(code)
@@ -138,4 +170,6 @@ function describeNetworkError(err) {
     : 'Не вдалося з’єднатися з NocoDB. Перевірте підключення до інтернету.';
 }
 
-module.exports = { TOKEN, TABLES, UpstreamError, fetchAllRecords, getRecord, describeNetworkError };
+module.exports = {
+  TOKEN, TABLES, UpstreamError, fetchAllRecords, getRecord, createRecord, updateRecord, changeLinks, describeNetworkError,
+};

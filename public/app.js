@@ -1,8 +1,9 @@
 'use strict';
 
 /* =============================================================================
-   Облік замовлень — інтерфейс лише для перегляду.
-   Дані надходять з локального сервера (server.js), який читає NocoDB.
+   Облік замовлень — перегляд даних CRM, створення й редагування замовлень.
+   Дані надходять з локального сервера (server.js), який працює з NocoDB.
+   В опублікованому артефакті (знімок даних) — лише перегляд.
    ============================================================================= */
 
 const PAGE_SIZE = 25;
@@ -28,6 +29,8 @@ const ICON_PATHS = {
   back: '<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>',
   external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
   arrow: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',
 };
 
 const icon = (name) =>
@@ -140,6 +143,7 @@ function normCode(v) {
 /* ---------- Модель даних ---------- */
 
 const db = { loaded: false, fetchedAt: null, byId: {} };
+let rawData = null; // відповіді сервера по розділах; з них будується db
 
 const NAMES = {
   quotes: (q) => `Замовлення ${q.Quote_ID || '#' + q.id}`,
@@ -215,10 +219,13 @@ function buildModel(raw) {
   for (const o of db.opportunities) {
     o.$company = resolve('companies', o.Company);
     o.$contact = resolve('contacts', o.Contact);
-    o.$product = resolve('products', o.Product);
+    // Product: тепер список зв'язків (угода має кілька товарів); раніше — текстовий код.
+    o.$products = Array.isArray(o.Product)
+      ? linkedMany('products', o.Product)
+      : [resolve('products', o.Product)].filter(Boolean);
     o.$company?.$opportunities.push(o);
     o.$contact?.$opportunities.push(o);
-    o.$product?.$opportunities.push(o);
+    for (const p of o.$products) p.$opportunities.push(o);
   }
 
   for (const key of ENTITY_ORDER) {
@@ -255,6 +262,11 @@ const primaryLink = (key, rec, label) =>
   `<a class="row-link" href="#/${key}/${rec.id}">${esc(label ?? NAMES[key](rec))}</a>`;
 const pill = (v) => (isBlank(v) ? DASH : `<span class="pill">${esc(v)}</span>`);
 
+// MultiSelect-поля (Products.Category) приходять масивом; старі дані — рядком.
+const listValues = (v) => (Array.isArray(v) ? v : [v]).filter((x) => !isBlank(x)).map(String);
+const listText = (v) => listValues(v).join(', ');
+const pills = (v) => (listValues(v).length ? listValues(v).map(pill).join(' ') : DASH);
+
 function paymentInfo(v) {
   if (isBlank(v)) return null;
   const raw = String(v).trim();
@@ -279,7 +291,7 @@ const paymentChecks = new Map();
 const canCheckPayment = (q) => !SNAPSHOT && !isBlank(q.Quote_ID) && (isBlank(q.Payment_Status) || isWaitingForPayment(q));
 
 function paymentOutcome(check) {
-  if (check.state === 'error') return { tone: 'neutral', icon: '?', label: 'Не вдалося перевірити', detail: check.message };
+  if (check.state === 'error') return { tone: 'critical', icon: '!', label: 'Не вдалося перевірити', detail: check.message };
   const r = check.result;
   switch (r.outcome) {
     case 'found': {
@@ -294,8 +306,22 @@ function paymentOutcome(check) {
     case 'not-found':
       return {
         tone: 'critical', icon: '✕', label: 'На жаль, оплата не знайдена',
-        detail: r.matches?.length ? 'Є записи про це замовлення, але без підтвердження оплати.' : 'Підтвердження оплати для цього замовлення не надходило.',
+        detail: r.matches?.length
+          ? `У веб-хуку є записи про замовлення ${r.orderNumber}, але жоден не підтверджує оплату.`
+          : `У веб-хуку замовлення немає жодного запису з номером замовлення ${r.orderNumber}.`,
       };
+    case 'no-webhook':
+      return {
+        tone: 'critical', icon: '!', label: 'Не вказано веб-хук',
+        detail: 'У замовленні не заповнене поле «Веб-хук замовлення» (Quote_Webhook), тому оплату ніде перевірити. Вкажіть адресу веб-хука в редагуванні замовлення.',
+      };
+    case 'bad-webhook':
+      return {
+        tone: 'critical', icon: '!', label: 'Веб-хук не підтримується',
+        detail: 'Перевірити оплату можна лише для адрес webhook.site (наприклад https://webhook.site/…). Виправте поле «Веб-хук замовлення».',
+      };
+    case 'no-number':
+      return { tone: 'critical', icon: '!', label: 'Немає номера замовлення', detail: 'Без номера замовлення оплату не знайти: заповніть поле «Номер замовлення».' };
     case 'amount-mismatch': {
       const latest = r.matches.find((m) => m.confirmed);
       const got = parseNumber(latest?.amount);
@@ -333,11 +359,12 @@ function paymentChecksSection(q) {
   const rows = check.result.matches;
   const body = rows.length
     ? `<div class="table-wrap"><table class="data-table"><thead><tr>
-        <th scope="col">Надійшло</th><th scope="col">Дата оплати</th><th scope="col" class="num">Сума</th><th scope="col">Підтверджено</th>
+        <th scope="col">Надійшло</th><th scope="col">Дата оплати</th><th scope="col">Платник</th><th scope="col" class="num">Сума</th><th scope="col">Підтверджено</th>
       </tr></thead><tbody>${rows
         .map((m) => `<tr>
           <td class="nowrap">${m.receivedAt ? dateTime(new Date(m.receivedAt)) : DASH}</td>
           <td class="nowrap">${date(parseIsoDate(m.date))}</td>
+          <td>${text([m.payer, m.method].filter((v) => !isBlank(v)).join(' · '))}</td>
           <td class="num">${money(parseNumber(m.amount))}</td>
           <td>${m.confirmed ? '<span class="status status-good"><span class="status-icon" aria-hidden="true">✓</span>Так</span>' : '<span class="status status-critical"><span class="status-icon" aria-hidden="true">✕</span>Ні</span>'}</td>
         </tr>`)
@@ -369,6 +396,9 @@ async function runPaymentCheck(id) {
     paymentChecks.set(id, { state: 'error', message: err.message });
   }
   rerenderInPlace();
+  // Повний текст результату — у спливаючому повідомленні, бо в таблиці видно лише коротку мітку.
+  const v = paymentOutcome(paymentChecks.get(id));
+  if (v) showToast(`${q.Quote_ID}: ${v.label}. ${v.detail}`);
 }
 
 // Перемальовує поточну сторінку без прокрутки вгору (список — лише таблицю, щоб не втратити фокус).
@@ -472,8 +502,8 @@ const VIEWS = {
       { key: 'owner', label: 'Відповідальний', value: (o) => o.Owner },
     ],
     search: (o) => [
-      o.Opportunity_ID, o.Description, refText(o.Company), refText(o.Contact), refText(o.Product), o.Owner, tr(STAGE_LABELS, o.Stage),
-      nameOf('companies', o.$company), nameOf('contacts', o.$contact), nameOf('products', o.$product),
+      o.Opportunity_ID, o.Description, refText(o.Company), refText(o.Contact), o.Owner, tr(STAGE_LABELS, o.Stage),
+      nameOf('companies', o.$company), nameOf('contacts', o.$contact), ...o.$products.map(NAMES.products),
     ],
     summary: (rows) => `Сума: ${money(sumOf(rows, (o) => o.Amount))}`,
     secondary: (o) => [o.Description, refLabel('companies', o.$company, o.Company), isNum(o.Amount) && fmt.money.format(o.Amount)],
@@ -486,15 +516,15 @@ const VIEWS = {
     columns: [
       col('name', 'Назва', (p) => NAMES.products(p), { render: (p) => primaryLink('products', p) }),
       col('sku', 'Артикул', (p) => p['Customer ID'], { mono: true }),
-      col('category', 'Категорія', (p) => p.Category, { render: (p) => pill(p.Category) }),
+      col('category', 'Категорія', (p) => listText(p.Category), { render: (p) => pills(p.Category) }),
       col('price', 'Ціна', (p) => p.$price, { render: (p) => money(p.$price), num: true }),
       col('quotes', 'Замовлення', (p) => p.$quotes.length, { render: (p) => countCell(p.$quotes.length), num: true }),
       col('code', 'Код продукту', (p) => p.Product_ID, { mono: true, muted: true }),
     ],
     defaultSort: { key: 'name', dir: 'asc' },
-    filters: [{ key: 'category', label: 'Категорія', value: (p) => p.Category }],
-    search: (p) => [p.Name, p.Product_ID, p['Customer ID'], p.Description, p.Category],
-    secondary: (p) => [p.Category, isNum(p.$price) && fmt.money.format(p.$price), p['Customer ID']],
+    filters: [{ key: 'category', label: 'Категорія', value: (p) => listValues(p.Category) }],
+    search: (p) => [p.Name, p.Product_ID, p['Customer ID'], p.Description, listText(p.Category)],
+    secondary: (p) => [listText(p.Category), isNum(p.$price) && fmt.money.format(p.$price), p['Customer ID']],
   },
 
   companies: {
@@ -674,9 +704,12 @@ function renderList(key) {
     .join('');
 
   viewEl.innerHTML = `
-    <header class="page-head">
-      <h1>${icon(view.icon)}${esc(view.title)}</h1>
-      <p class="page-sub">${esc(view.description)}</p>
+    <header class="page-head page-head-actions">
+      <div>
+        <h1>${icon(view.icon)}${esc(view.title)}</h1>
+        <p class="page-sub">${esc(view.description)}</p>
+      </div>
+      ${key === 'quotes' && canEditQuotes() ? `<a class="btn btn-primary" href="#/quotes/new">${icon('plus')}Нове замовлення</a>` : ''}
     </header>
     <div class="toolbar">
       <label class="search-field">${icon('search')}
@@ -736,7 +769,7 @@ const card = (title, body) =>
 const metric = (label, value) =>
   `<div class="metric"><span class="metric-label">${esc(label)}</span><span class="metric-value">${value}</span></div>`;
 
-function detailHeader(key, { kicker, title, subtitle, metrics }) {
+function detailHeader(key, { kicker, title, subtitle, metrics, actions }) {
   const view = VIEWS[key];
   return `
     <nav class="crumbs" aria-label="Навігація"><a href="#/${key}">${icon('back')}${esc(view.title)}</a></nav>
@@ -746,7 +779,7 @@ function detailHeader(key, { kicker, title, subtitle, metrics }) {
         <h1>${esc(title)}</h1>
         ${subtitle ? `<p class="page-sub">${subtitle}</p>` : ''}
       </div>
-      ${metrics ? `<div class="metrics">${metrics}</div>` : ''}
+      ${metrics || actions ? `<div class="detail-side">${actions ? `<div class="detail-actions">${actions}</div>` : ''}${metrics ? `<div class="metrics">${metrics}</div>` : ''}</div>` : ''}
     </header>`;
 }
 
@@ -784,7 +817,8 @@ const DETAILS = {
     const subtitle =
       [q.$date && `від ${fmt.date.format(q.$date)}`, q.Author && `автор: ${q.Author}`].filter(Boolean).map(esc).join(' · ') +
       (paymentInfo(q.Payment_Status) ? ` ${paymentPill(q.Payment_Status)}` : '');
-    return `${detailHeader('quotes', { kicker: 'Замовлення', title: NAMES.quotes(q), subtitle, metrics: metric('Сума замовлення', money(q.Amount)) })}
+    const actions = canEditQuotes() ? `<a class="btn btn-sm" href="#/quotes/${q.id}/edit">${icon('edit')}Редагувати</a>` : '';
+    return `${detailHeader('quotes', { kicker: 'Замовлення', title: NAMES.quotes(q), subtitle, metrics: metric('Сума замовлення', money(q.Amount)), actions })}
       <div class="detail-grid">
         ${card('Деталі замовлення', kv([
           ['Номер замовлення', text(q.Quote_ID)],
@@ -826,7 +860,7 @@ const DETAILS = {
           ['Відповідальний', text(o.Owner)],
           ['Компанія', ref('companies', o.$company, o.Company)],
           ['Контакт', ref('contacts', o.$contact, o.Contact)],
-          ['Продукт', ref('products', o.$product, o.Product)],
+          ['Продукти', o.$products.length ? refList('products', o.$products) : ref('products', null, Array.isArray(o.Product) ? null : o.Product)],
         ]))}
       </div>
       ${related('quotes', 'Замовлення', o.$quotes, ['number', 'date', 'company', 'product', 'amount', 'payment'], 'quotes')}
@@ -837,7 +871,7 @@ const DETAILS = {
     return `${detailHeader('products', {
       kicker: 'Продукт',
       title: NAMES.products(p),
-      subtitle: [p.Category, p['Customer ID'] && `артикул ${p['Customer ID']}`].filter(Boolean).map(esc).join(' · '),
+      subtitle: [listText(p.Category), p['Customer ID'] && `артикул ${p['Customer ID']}`].filter(Boolean).map(esc).join(' · '),
       metrics: metric('Ціна', money(p.$price)) + metric('Замовлень', fmt.number.format(p.$quotes.length)),
     })}
       <div class="detail-grid">
@@ -845,7 +879,7 @@ const DETAILS = {
           ['Назва', text(p.Name)],
           ['Код продукту', `<span class="mono">${text(p.Product_ID)}</span>`],
           ['Артикул', text(p['Customer ID'])],
-          ['Категорія', text(p.Category)],
+          ['Категорія', pills(p.Category)],
           ['Ціна', money(p.$price)],
           ['Зображення', isBlank(p.Image) ? DASH : `<span class="muted mono">${esc(p.Image)}</span>`],
         ]))}
@@ -933,6 +967,245 @@ const DETAILS = {
       ${recordMeta(a)}`;
   },
 };
+
+/* ---------- Створення та редагування замовлень ---------- */
+
+// Лише жива версія: опублікований артефакт містить знімок і не може писати в NocoDB.
+const canEditQuotes = () => !SNAPSHOT;
+
+const PAYMENT_CHOICES = [
+  ['Waiting for payment', 'Очікує оплати'],
+  ['Paid', 'Оплачено'],
+  ['Canceled', 'Скасовано'],
+];
+
+// Стан відкритої форми: { hash, id, updatedAt, dirty, saving }. Поки форма відкрита, її DOM не
+// перемальовується (наприклад, після оновлення даних), щоб не втратити введене.
+let quoteForm = null;
+
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function newQuoteNumber() {
+  const taken = new Set(db.quotes.map((q) => String(q.Quote_ID ?? '').trim().toLowerCase()));
+  for (;;) {
+    const id = [...crypto.getRandomValues(new Uint8Array(4))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (!taken.has(id)) return id;
+  }
+}
+
+const sortedBy = (list, label) => [...list].sort((a, b) => collator.compare(label(a), label(b)));
+const clip = (v, n) => (String(v).length > n ? `${String(v).slice(0, n - 1)}…` : String(v));
+const opportunityLabel = (o) =>
+  [o.Opportunity_ID || `#${o.id}`, !isBlank(o.Description) && clip(o.Description, 60), refLabel('companies', o.$company, o.Company)]
+    .filter((v) => !isBlank(v) && v !== false)
+    .join(' · ');
+const contactLabel = (c) => [NAMES.contacts(c), c.$company && NAMES.companies(c.$company)].filter(Boolean).join(' · ');
+
+function selectOptions(list, label, selectedId, emptyLabel) {
+  return `<option value="">${esc(emptyLabel)}</option>${sortedBy(list, label)
+    .map((r) => `<option value="${r.id}"${r.id === selectedId ? ' selected' : ''}>${esc(label(r))}</option>`)
+    .join('')}`;
+}
+
+// Якщо обрано компанію, у списку контактів лише її працівники (і поточний контакт, якщо він з іншої компанії).
+function contactOptions(companyId, selectedId) {
+  const company = db.byId.companies.get(companyId);
+  let list = company?.$contacts.length ? [...company.$contacts] : db.contacts;
+  const selected = db.byId.contacts.get(selectedId);
+  if (selected && !list.includes(selected)) list = [...list, selected];
+  return selectOptions(list, contactLabel, selectedId, '— не вказано —');
+}
+
+function productPicker(selected) {
+  const chosen = new Set(selected.map((p) => p.id));
+  const list = sortedBy(db.products, NAMES.products).sort((a, b) => chosen.has(b.id) - chosen.has(a.id));
+  const items = list
+    .map((p) => {
+      const haystack = [NAMES.products(p), p['Customer ID'], p.Product_ID, listText(p.Category)].filter((v) => !isBlank(v)).join(' ').toLowerCase();
+      return `<label class="product-option" data-search="${esc(haystack)}">
+        <input type="checkbox" name="Products" value="${p.id}" data-price="${isNum(p.$price) ? p.$price : ''}"${chosen.has(p.id) ? ' checked' : ''}>
+        <span class="product-name">${esc(NAMES.products(p))}${isBlank(p['Customer ID']) ? '' : ` <span class="muted mono">${esc(p['Customer ID'])}</span>`}</span>
+        <span class="product-price">${money(p.$price)}</span>
+      </label>`;
+    })
+    .join('');
+  return `<div class="product-picker">
+    <label class="search-field">${icon('search')}
+      <input type="search" data-product-filter placeholder="Знайти продукт…" aria-label="Знайти продукт" autocomplete="off">
+    </label>
+    <div class="product-list" role="group" aria-label="Продукти">${items}</div>
+    <p class="form-hint" data-product-summary></p>
+  </div>`;
+}
+
+function updateProductSummary(form) {
+  const el = form.querySelector('[data-product-summary]');
+  if (!el) return;
+  const checked = [...form.querySelectorAll('input[name="Products"]:checked')];
+  const total = checked.reduce((acc, i) => acc + (Number(i.dataset.price) || 0), 0);
+  el.innerHTML = checked.length
+    ? `Обрано ${fmt.number.format(checked.length)} · сума за цінами ${esc(fmt.money.format(total))}
+       <button type="button" class="btn btn-ghost btn-sm" data-fill-amount="${total.toFixed(2)}">Підставити в суму</button>`
+    : 'Продукти не обрано.';
+}
+
+function renderQuoteForm(id) {
+  if (quoteForm && quoteForm.hash === routeHash && document.getElementById('quote-form')) return; // уже відкрита
+  const q = id === null ? null : db.byId.quotes.get(id);
+  if (id !== null && !q) return renderDetail('quotes', id);
+
+  // updatedAt — версія запису на момент відкриття форми: якщо його тим часом змінять
+  // в NocoDB, сервер відмовить у збереженні, а не перезапише чужі зміни.
+  quoteForm = { hash: routeHash, id, updatedAt: typeof q?.UpdatedAt === 'string' ? q.UpdatedAt : null, dirty: false, saving: false };
+  const title = q ? `Редагування: ${NAMES.quotes(q)}` : 'Нове замовлення';
+  const back = q ? `#/quotes/${q.id}` : '#/quotes';
+  setTitle(title);
+
+  const field = (label, control, { wide = false, hint = '' } = {}) =>
+    `<label class="form-field${wide ? ' form-wide' : ''}"><span class="form-label">${label}</span>${control}${hint ? `<span class="form-hint">${hint}</span>` : ''}</label>`;
+  const status = q ? PAYMENT_CHOICES.find(([v]) => v.toLowerCase() === String(q.Payment_Status ?? '').trim().toLowerCase())?.[0] ?? '' : 'Waiting for payment';
+  const unknownStatus = q && !isBlank(q.Payment_Status) && !status ? q.Payment_Status : null;
+
+  viewEl.innerHTML = `
+    <nav class="crumbs" aria-label="Навігація"><a href="${back}">${icon('back')}${esc(q ? NAMES.quotes(q) : VIEWS.quotes.title)}</a></nav>
+    <header class="page-head"><h1>${icon(q ? 'edit' : 'plus')}${esc(title)}</h1>
+      <p class="page-sub">Зміни одразу записуються в NocoDB.</p></header>
+    <form id="quote-form" class="card form-card" autocomplete="off">
+      <div class="form-grid">
+        ${field('Номер замовлення <span class="req" aria-hidden="true">*</span>',
+          `<input type="text" name="Quote_ID" required maxlength="100" value="${esc(q ? q.Quote_ID ?? '' : newQuoteNumber())}" class="mono">`)}
+        ${field('Дата', `<input type="date" name="Date" value="${esc(q ? (q.$date ? isoDay(q.$date) : '') : isoDay(new Date()))}">`)}
+        ${field('Сума', `<input type="number" name="Amount" min="0" step="0.01" inputmode="decimal" value="${q && isNum(q.Amount) ? q.Amount : ''}">`)}
+        ${field('Оплата', `<select name="Payment_Status">
+          <option value="">— не вказано —</option>
+          ${PAYMENT_CHOICES.map(([v, l]) => `<option value="${v}"${v === status ? ' selected' : ''}>${l}</option>`).join('')}
+          ${unknownStatus ? `<option value="${esc(unknownStatus)}" selected>${esc(unknownStatus)}</option>` : ''}
+        </select>`)}
+        ${field('Компанія', `<select name="Company">${selectOptions(db.companies, NAMES.companies, q?.$company?.id ?? null, '— не вказано —')}</select>`)}
+        ${field('Контакт', `<select name="Contact">${contactOptions(q?.$company?.id ?? null, q?.$contact?.id ?? null)}</select>`,
+          { hint: 'Список звужується до працівників обраної компанії.' })}
+        ${field('Лід', `<select name="Opportunity">${selectOptions(db.opportunities, opportunityLabel, q?.$opportunity?.id ?? null, '— без ліда —')}</select>`)}
+        ${field('Автор', `<input type="text" name="Author" maxlength="200" value="${esc(q?.Author ?? '')}">`)}
+        ${field('Веб-хук замовлення', `<input type="url" name="Quote_Webhook" maxlength="2000" spellcheck="false" placeholder="https://…" class="mono" value="${esc(q?.Quote_Webhook ?? '')}">`,
+          { wide: true, hint: 'Адреса, на яку надсилаються події цього замовлення (поле Quote_Webhook).' })}
+        ${field('Примітки', `<textarea name="Notes" rows="3" maxlength="5000">${esc(q?.Notes ?? '')}</textarea>`, { wide: true })}
+        <div class="form-field form-wide"><span class="form-label">Продукти</span>${productPicker(q ? q.$products : [])}</div>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <footer class="form-actions">
+        <button type="submit" class="btn btn-primary">${q ? 'Зберегти зміни' : 'Створити замовлення'}</button>
+        <a class="btn" href="${back}">Скасувати</a>
+      </footer>
+    </form>`;
+  updateProductSummary(document.getElementById('quote-form'));
+}
+
+function readQuoteForm(form) {
+  const data = new FormData(form);
+  const value = (name) => String(data.get(name) ?? '').trim();
+  const linkId = (name) => (value(name) ? Number(value(name)) : null);
+  return {
+    Quote_ID: value('Quote_ID'),
+    'Date/Time': value('Date') || null,
+    Amount: value('Amount') === '' ? null : Number(value('Amount')),
+    Payment_Status: value('Payment_Status') || null,
+    Company: linkId('Company'),
+    Contact: linkId('Contact'),
+    Opportunity: linkId('Opportunity'),
+    Author: value('Author') || null,
+    Notes: value('Notes') || null,
+    Quote_Webhook: value('Quote_Webhook') || null,
+    Products: data.getAll('Products').map(Number),
+  };
+}
+
+function showFormError(form, message) {
+  const el = form.querySelector('.form-error');
+  el.textContent = message;
+  el.hidden = !message;
+  if (message) el.scrollIntoView({ block: 'nearest' });
+}
+
+// Замінює (або додає) одне замовлення в уже завантажених даних і перебудовує зв'язки.
+function upsertQuote(record) {
+  const list = rawData.quotes.records;
+  const i = list.findIndex((r) => r.id === record.id);
+  if (i >= 0) list[i] = record;
+  else list.push(record);
+  buildModel(rawData);
+  renderNav();
+}
+
+async function reloadQuotes() {
+  const res = await fetch('/api/records/quotes?refresh=1', { headers: { accept: 'application/json' } });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body) throw new Error(body?.error || `Сервер повернув помилку ${res.status}.`);
+  rawData.quotes = body;
+  buildModel(rawData);
+  renderNav();
+}
+
+async function submitQuoteForm(form) {
+  if (!quoteForm || quoteForm.saving) return;
+  const { id } = quoteForm;
+  const payload = readQuoteForm(form);
+  const number = payload.Quote_ID.toLowerCase();
+  const duplicate = db.quotes.find((q) => q.id !== id && String(q.Quote_ID ?? '').trim().toLowerCase() === number);
+  if (duplicate) return showFormError(form, `Замовлення з номером «${payload.Quote_ID}» уже існує.`);
+  if (id !== null && quoteForm.updatedAt) payload.expectedUpdatedAt = quoteForm.updatedAt;
+
+  quoteForm.saving = true;
+  const submitBtn = form.querySelector('[type="submit"]');
+  const submitLabel = submitBtn.textContent;
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Зберігаю…';
+  showFormError(form, '');
+
+  try {
+    let res;
+    try {
+      res = await fetch(id === null ? '/api/quotes' : `/api/quotes/${id}`, {
+        method: id === null ? 'POST' : 'PATCH',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      throw new Error('Немає зв’язку з локальним сервером. Перевірте, чи запущено server.js.');
+    }
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body?.record) {
+      const message = body?.error || `Сервер повернув помилку ${res.status}.`;
+      if (body?.createdId) {
+        // Замовлення створено, але не все вдалося зберегти: відкриваємо його, щоб не створити дубль.
+        quoteForm = null;
+        await reloadQuotes().catch(() => {});
+        navigate(`#/quotes/${body.createdId}`);
+        showToast(`Замовлення створено, але не повністю: ${message} Перевірте його та відредагуйте.`);
+        return;
+      }
+      throw new Error(message);
+    }
+    upsertQuote(body.record);
+    quoteForm = null;
+    navigate(`#/quotes/${body.record.id}`);
+    showToast(id === null ? 'Замовлення створено.' : 'Зміни збережено.');
+  } catch (err) {
+    if (quoteForm) {
+      quoteForm.saving = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = submitLabel;
+    }
+    showFormError(form, err.message);
+  }
+}
+
+// Чи можна піти з форми: якщо є незбережені зміни, питаємо користувача.
+function confirmLeaveForm() {
+  if (!quoteForm?.dirty || quoteForm.saving) return true;
+  if (!window.confirm('Є незбережені зміни. Вийти без збереження?')) return false;
+  quoteForm = null;
+  return true;
+}
 
 function renderDetail(key, id) {
   const rec = db.byId[key].get(id);
@@ -1166,6 +1439,7 @@ let route = { name: 'dashboard' };
 let routeHash = location.hash || '#/';
 
 function navigate(hash) {
+  if (hash !== routeHash && !confirmLeaveForm()) return;
   if (hash !== routeHash) {
     routeHash = hash;
     try {
@@ -1191,7 +1465,12 @@ function parseRoute() {
     try { q = decodeURIComponent(q); } catch { /* залишаємо як є */ }
     return { name: 'search', q };
   }
-  const [key, id] = hash.split('/');
+  const [key, id, action] = hash.split('/');
+  if (key === 'quotes' && canEditQuotes()) {
+    if (id === 'new' && !action) return { name: 'quoteForm', key, id: null };
+    if (/^\d+$/.test(id) && action === 'edit') return { name: 'quoteForm', key, id: Number(id) };
+  }
+  if (action !== undefined) return { name: 'notfound' };
   if (Object.hasOwn(VIEWS, key)) return id ? { name: 'detail', key, id: Number(id) } : { name: 'list', key };
   return { name: 'notfound' };
 }
@@ -1230,12 +1509,14 @@ function render() {
   hideTip();
   updateNavActive();
   if (route.name === 'search') searchInput.value = route.q;
+  if (route.name !== 'quoteForm' || quoteForm?.hash !== routeHash) quoteForm = null;
   if (!db.loaded) return;
 
   switch (route.name) {
     case 'dashboard': return renderDashboard();
     case 'list': return renderList(route.key);
     case 'detail': return renderDetail(route.key, route.id);
+    case 'quoteForm': return renderQuoteForm(route.id);
     case 'search': return renderSearch(route.q);
     default:
       setTitle('Сторінку не знайдено');
@@ -1273,7 +1554,7 @@ function showToast(message) {
   toastEl.textContent = message;
   toastEl.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastEl.hidden = true; }, 6000);
+  toastTimer = setTimeout(() => { toastEl.hidden = true; }, Math.max(6000, message.length * 70));
 }
 
 // Опублікований артефакт містить знімок даних у <script id="snapshot"> і не звертається до мережі.
@@ -1290,7 +1571,8 @@ function readSnapshot() {
 const SNAPSHOT = readSnapshot();
 
 function loadSnapshot() {
-  buildModel(SNAPSHOT.tables);
+  rawData = SNAPSHOT.tables;
+  buildModel(rawData);
   db.loaded = true;
   db.fetchedAt = new Date(SNAPSHOT.fetchedAt);
   updatedAtEl.textContent = `Знімок даних від ${fmt.dateTime.format(db.fetchedAt)}`;
@@ -1328,7 +1610,8 @@ async function loadData(refresh = false) {
       }),
     );
 
-    buildModel(Object.fromEntries(entries));
+    rawData = Object.fromEntries(entries);
+    buildModel(rawData);
     db.loaded = true;
     db.fetchedAt = new Date(Math.min(...entries.map(([, b]) => Date.parse(b.fetchedAt) || Date.now())));
     updatedAtEl.textContent = `Дані станом на ${fmt.time.format(db.fetchedAt)}`;
@@ -1396,6 +1679,16 @@ window.addEventListener('scroll', hideTip, { passive: true });
 /* ---------- Події ---------- */
 
 viewEl.addEventListener('input', (e) => {
+  const form = e.target.closest('#quote-form');
+  if (form) {
+    if (e.target.matches('[data-product-filter]')) {
+      const q = e.target.value.trim().toLowerCase();
+      for (const item of form.querySelectorAll('.product-option')) item.hidden = Boolean(q) && !item.dataset.search.includes(q);
+      return;
+    }
+    if (quoteForm) quoteForm.dirty = true;
+    return;
+  }
   if (!e.target.matches('[data-list-search]') || route.name !== 'list') return;
   const st = stateFor(route.key);
   st.q = e.target.value;
@@ -1404,6 +1697,21 @@ viewEl.addEventListener('input', (e) => {
 });
 
 viewEl.addEventListener('change', (e) => {
+  const form = e.target.closest('#quote-form');
+  if (form) {
+    if (quoteForm) quoteForm.dirty = true;
+    if (e.target.name === 'Company') {
+      const contact = form.elements.Contact;
+      contact.innerHTML = contactOptions(Number(e.target.value) || null, Number(contact.value) || null);
+    } else if (e.target.name === 'Contact') {
+      // Обрали контакт без компанії — підставляємо його компанію.
+      const c = db.byId.contacts.get(Number(e.target.value));
+      if (c?.$company && !form.elements.Company.value) form.elements.Company.value = String(c.$company.id);
+    } else if (e.target.name === 'Products') {
+      updateProductSummary(form);
+    }
+    return;
+  }
   const select = e.target.closest('select[data-filter]');
   if (!select || route.name !== 'list') return;
   const st = stateFor(route.key);
@@ -1435,6 +1743,14 @@ viewEl.addEventListener('click', (e) => {
   if (e.target.closest('[data-reset-list]') && route.name === 'list') {
     delete listState[route.key];
     renderList(route.key);
+    return;
+  }
+
+  const fillAmount = e.target.closest('[data-fill-amount]');
+  if (fillAmount) {
+    const form = fillAmount.closest('form');
+    form.elements.Amount.value = fillAmount.dataset.fillAmount;
+    if (quoteForm) quoteForm.dirty = true;
     return;
   }
 
@@ -1476,6 +1792,16 @@ viewEl.addEventListener('click', (e) => {
   }
 });
 
+viewEl.addEventListener('submit', (e) => {
+  if (e.target.id !== 'quote-form') return;
+  e.preventDefault();
+  submitQuoteForm(e.target);
+});
+
+window.addEventListener('beforeunload', (e) => {
+  if (quoteForm?.dirty && !quoteForm.saving) e.preventDefault();
+});
+
 searchForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const q = searchInput.value.trim();
@@ -1496,6 +1822,10 @@ for (const type of ['popstate', 'hashchange']) {
   window.addEventListener(type, () => {
     const hash = location.hash || '#/';
     if (hash === routeHash) return;
+    if (!confirmLeaveForm()) {
+      try { history.pushState(null, '', routeHash); } catch { /* обмежений фрейм */ }
+      return;
+    }
     routeHash = hash;
     onRouteChange();
   });
@@ -1505,7 +1835,9 @@ for (const type of ['popstate', 'hashchange']) {
 
 searchForm.insertAdjacentHTML('afterbegin', icon('search'));
 refreshBtn.insertAdjacentHTML('afterbegin', icon('refresh'));
-document.getElementById('readonly-badge').innerHTML = `${icon('eye')}Лише перегляд`;
+document.getElementById('readonly-badge').innerHTML = SNAPSHOT
+  ? `${icon('eye')}Лише перегляд`
+  : `${icon('edit')}Можна змінювати замовлення`;
 
 if (parseRoute().name === 'notfound') routeHash = '#/';
 route = parseRoute();
