@@ -8,26 +8,34 @@
 
 ## Таблиці та поля
 
-Типи зв'язків: `mo` = many-to-one (одне значення), `om` = one-to-many (зворотний бік), `mm` = many-to-many.
+Типи зв'язків: `mo` = many-to-one (одне значення), `om` = one-to-many (зворотний бік), `mm` = many-to-many, `oo` = one-to-one.
 
 ### Quotes (`m3dyeoquca1l9b3`) — «Замовлення»
 - Quote_ID, Notes, Author: SingleLineText
 - Amount: Decimal
 - Date/Time: Date
-- Payment_Status: SingleLineText (`c2nhtw47ymucszt`), за замовчуванням «Waiting for payment»; значення «Waiting for payment» / «Paid», згодом «Canceled». В інтерфейсі: «Очікує оплати» / «Оплачено» / «Скасовано»
+- Payment_Status: SingleSelect (`c2nhtw47ymucszt`), без значення за замовчуванням; варіанти «Waiting for payment» / «Paid» / «Canceled». В інтерфейсі: «Очікує оплати» / «Оплачено» / «Скасовано». Станом на 2026-12-18: 527 Paid, 13 Waiting for payment (Id 3, 6, 7, 9–18). Id 1 оплачено за веб-хуком 2026-12-14; Id 2, 4, 5, 8, 19, 20 — за оплатами з веб-хука 5f1810d4 (2026-12-18), Shipment_Status у них лишився Processing
+- Shipment_Status: SingleSelect (`c7jufh5n5qm415v`), додано 2026-12-10, без значення за замовчуванням; варіанти «Processing» (обробляється) / «Shipping» (доставляється) / «Shipped» (доставлено) / «Canceled» (скасовано). Станом на 2026-12-14: 521 Shipped, 19 Processing (Id 2–20, неоплачені)
+- Quote_Webhook: URL (`cua4ii7xp5gexvu`) — адреса веб-хука для замовлення. Станом на 2026-12-14 заповнено в Id 1–21, усі з однією адресою webhook.site (04653226-…)
 - Opportunity → Opportunities [mo] (`cxtmefpoonkw4kl`)
 - Company → Companies [mo] (`cm2uejehlgx6d0p`)
 - Contact → Contacts [mo] (`c858wri1e28m9ms`)
 - **Products → Products [mm] (`cd6s62ka0jmbaj4`)** — квота може мати кілька товарів
 
 ### Products (`mr6oh68zooj8s3t`)
-- Product_ID, Customer ID, Name, Description, Category, Image, Price: SingleLineText
+- Product_ID, Customer ID, Name, Description, Image: SingleLineText
+- Category: MultiSelect (варіанти: Напої, Обладнання, Інше, Продукти харчування, Витратні матеріали, Аксесуари, Запчастини, Пакування, Засоби для чищення, Послуги, а також дубль «Аксессуари»)
+- Price: Decimal (станом на 2026-12-12; раніше був текстом)
 - **Quotes → Quotes [mm] (`cjmg5wa080l7m3t`)** — зворотний бік many-to-many
+- Opportunity → Opportunities [mo] (`ctubf5qzynob104`) — зворотний бік Opportunities.Product
 
 ### Opportunities (`mx1mt4x1hoi2fkm`)
-- Opportunity_ID, Company, Contact, Description, Product, Stage, Owner: SingleLineText (Company/Contact/Product тут просто текст)
+- Opportunity_ID, Company, Description, Stage, Owner: SingleLineText (Company досі просто текст)
 - Amount: Decimal
 - Quotes → Quotes [om] (`c6u95cnt9omvw6o`)
+- Contact → Contacts [oo] (`cej0bzjw7tyaqyn`) — один контакт на угоду, і контакт може бути лише в одній угоді
+- Product → Products [om] (`cv6if7itcf4kn8z`) — угода має кілька товарів, але кожен товар може бути лише в одній угоді
+- Станом на 2026-11-26: Amount = сума пов'язаних квот, Stage «Closed Won» для угод із замовленнями. Після перерахунку сум квот Id 2–20 (2026-12-14) Amount угод уже не збігається з сумою квот (не перераховували на прохання користувача)
 
 ### Companies (`mverd6x9bht6j4s`)
 - Company_ID, Name, URL, Logo, Address: SingleLineText
@@ -40,6 +48,7 @@
 - Company → Companies [mo] (`cltawntfjjens4v`) — компанія, де працює контакт
 - Quotes → Quotes [om] (`cn9r3f58bbddvym`)
 - Activities → Activity [om] (`cib2u2d584o5mb3`)
+- Opportunity → Opportunities [oo] (`cbjf0wl0y6fysr1`) — зворотний бік Opportunities.Contact
 
 ### Activity (`mm57w7v7zqqft4c`)
 - Activity_ID, Type, Date/Time, Author: SingleLineText
